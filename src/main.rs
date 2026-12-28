@@ -121,7 +121,7 @@ fn start_locked(
     let uid = unsafe { libc::geteuid() };
     launchd::bootout(uid)?;
     wait_for_daemon_exit(directory, LIFECYCLE_TIMEOUT)?;
-    let browser = resolve_ego_browser()?;
+    let browser = resolve_ego_browser(home)?;
     let bridge = std::env::current_exe()?.canonicalize()?;
     start_stopped_with_browser_locked(home, paths, directory, &bridge, &browser)?;
     Ok(true)
@@ -184,7 +184,7 @@ fn run_restart() -> io::Result<i32> {
     let _lifecycle_lock = daemon::DaemonLock::acquire_lifecycle(&directory)?;
     coordinate_restart(
         || {
-            let browser = resolve_ego_browser()?;
+            let browser = resolve_ego_browser(&home)?;
             let bridge = std::env::current_exe()?.canonicalize()?;
             launchd::plist(&bridge, &browser)?;
             Ok((bridge, browser))
@@ -474,12 +474,19 @@ fn browser_check(directory: &Path) -> String {
         .and_then(|config| {
             config.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "config not found"))
         })
-        .and_then(|config| daemon::validate_ego_browser(Path::new(&config.ego_browser_path)));
+        .and_then(|config| {
+            let entry = Path::new(&config.ego_browser_path);
+            let target = daemon::browser_target(entry).map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", entry.display()))
+            })?;
+            Ok(if entry == target {
+                config.ego_browser_path
+            } else {
+                format!("{} -> {}", entry.display(), target.display())
+            })
+        });
     match result {
-        Ok(path) => format!(
-            "PASS mac.browser: valid configured executable {}",
-            path.display()
-        ),
+        Ok(path) => format!("PASS mac.browser: valid configured executable {path}"),
         Err(error) => format!("FAIL mac.browser: configured executable invalid: {error}"),
     }
 }
@@ -1181,12 +1188,17 @@ fn home_directory() -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_ego_browser() -> io::Result<PathBuf> {
+fn resolve_ego_browser(home: &Path) -> io::Result<PathBuf> {
     let path = std::env::var_os("PATH")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PATH is not set"))?;
-    for directory in std::env::split_paths(&path) {
+    resolve_ego_browser_in(home, &path)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_ego_browser_in(home: &Path, path: &OsStr) -> io::Result<PathBuf> {
+    for directory in std::env::split_paths(path) {
         let candidate = directory.join("ego-browser");
-        if let Ok(browser) = daemon::validate_ego_browser(&candidate) {
+        if let Ok(browser) = daemon::select_browser_entry_from_path(home, &candidate) {
             return Ok(browser);
         }
     }
