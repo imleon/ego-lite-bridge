@@ -27,6 +27,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 pub(crate) const SHUTDOWN_TOTAL: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+const DEFAULT_BROWSER_ENTRY: &str = ".local/bin/ego-browser";
 
 #[derive(Debug)]
 pub(crate) struct ApplicationPaths {
@@ -74,12 +76,12 @@ pub(crate) fn configured_ego_browser(home: &Path) -> io::Result<PathBuf> {
     let config = store
         .load()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "config not found"))?;
-    validate_ego_browser(Path::new(&config.ego_browser_path))
+    validate_browser_entry(home, Path::new(&config.ego_browser_path))
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn clear_stop_intent(home: &Path, ego_browser: &Path) -> io::Result<()> {
-    let browser = validate_ego_browser(ego_browser)?;
+    let browser = validate_browser_entry(home, ego_browser)?;
     let directory = open_application_directory(home)?;
     let store = config::ConfigStore::open(directory.path())?;
     let browser = browser.to_str().ok_or_else(|| {
@@ -265,7 +267,7 @@ struct DaemonActor {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn run(home: &Path, ego_browser: &Path) -> io::Result<()> {
-    let browser = validate_ego_browser(ego_browser)?;
+    let browser = validate_browser_entry(home, ego_browser)?;
     let directory = open_application_directory(home)?;
     let lock = DaemonLock::acquire(&directory)?;
     let store = config::ConfigStore::open(directory.path())?;
@@ -1343,7 +1345,36 @@ fn parse_id(value: &str) -> io::Result<[u8; 16]> {
     Ok(bytes)
 }
 
-pub(crate) fn validate_ego_browser(path: &Path) -> io::Result<PathBuf> {
+#[cfg(target_os = "macos")]
+pub(crate) fn select_browser_entry_from_path(home: &Path, candidate: &Path) -> io::Result<PathBuf> {
+    let target = validate_ego_browser(candidate)?;
+    if candidate == home.join(DEFAULT_BROWSER_ENTRY) && target.ends_with("ego-browser") {
+        return Ok(candidate.to_owned());
+    }
+    Ok(target)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_browser_entry(home: &Path, entry: &Path) -> io::Result<PathBuf> {
+    let target = browser_target(entry)?;
+    if entry == home.join(DEFAULT_BROWSER_ENTRY) {
+        return Ok(entry.to_owned());
+    }
+    Ok(target)
+}
+
+pub(crate) fn browser_target(entry: &Path) -> io::Result<PathBuf> {
+    let target = validate_ego_browser(entry)?;
+    if entry.ends_with("ego-browser") && !target.ends_with("ego-browser") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ego-browser entry must resolve to an executable named ego-browser",
+        ));
+    }
+    Ok(target)
+}
+
+fn validate_ego_browser(path: &Path) -> io::Result<PathBuf> {
     validate_ego_browser_with(path, admin_group_id()?)
 }
 
@@ -1591,6 +1622,70 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o600))
             .expect("clear executable mode");
         assert!(validate_ego_browser(&executable).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn browser_entry_survives_an_update_and_config_reload() {
+        let home = TestDir::new();
+        let bin = home.0.join(".local/bin");
+        fs::create_dir_all(&bin).expect("create bin");
+        let entry = bin.join("ego-browser");
+        let active = home.0.join("active");
+        symlink(active.join("ego-browser"), &entry).expect("create browser entry");
+        for version in ["old", "new"] {
+            let directory = home.0.join(version);
+            fs::create_dir(&directory).expect("create version directory");
+            let executable = directory.join("ego-browser");
+            fs::write(&executable, b"#!/bin/sh\n").expect("write executable");
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        symlink("old", &active).expect("select old version");
+        let custom = home.0.join("ego-browser");
+        symlink(&entry, &custom).expect("link custom entry");
+        let directory = application_paths(&home.0)
+            .expect("application paths")
+            .directory;
+        let path = std::env::join_paths([&home.0, &bin]).expect("custom bin first");
+        let pinned = crate::resolve_ego_browser_in(&home.0, &path).expect("select custom browser");
+        assert_eq!(pinned, entry.canonicalize().expect("pinned custom target"));
+        clear_stop_intent(&home.0, &pinned).expect("persist custom entry");
+        assert_eq!(
+            configured_ego_browser(&home.0).expect("reload custom entry"),
+            pinned
+        );
+        let pinned_check = crate::browser_check(&directory);
+        assert!(pinned_check.contains(pinned.to_str().expect("pinned path")));
+        assert!(!pinned_check.contains(entry.to_str().expect("entry path")));
+        let selected =
+            crate::resolve_ego_browser_in(&home.0, bin.as_os_str()).expect("select browser");
+        clear_stop_intent(&home.0, &selected).expect("persist browser entry");
+        fs::remove_file(&active).expect("unlink old version");
+        symlink("new", &active).expect("select new version");
+        fs::remove_dir_all(home.0.join("old")).expect("remove old version");
+        assert_eq!(
+            configured_ego_browser(&home.0).expect("reload entry"),
+            entry
+        );
+        let check = crate::browser_check(&directory);
+        assert!(check.contains(entry.to_str().expect("entry path")));
+        assert!(check.contains("new/ego-browser"));
+        let alias = home.0.join("custom-command");
+        fs::rename(entry.canonicalize().expect("new target"), &alias).expect("rename target");
+        fs::remove_file(&entry).expect("remove entry");
+        symlink(&alias, &entry).expect("link a custom command");
+        assert!(configured_ego_browser(&home.0).is_err());
+        assert!(clear_stop_intent(&home.0, &selected).is_err());
+        assert!(crate::browser_check(&directory).starts_with("FAIL mac.browser"));
+        let pinned_alias =
+            crate::resolve_ego_browser_in(&home.0, bin.as_os_str()).expect("select custom alias");
+        assert_eq!(pinned_alias, alias.canonicalize().expect("pinned alias"));
+        clear_stop_intent(&home.0, &pinned_alias).expect("persist custom alias");
+        fs::remove_file(&entry).expect("remove custom alias");
+        assert_eq!(
+            configured_ego_browser(&home.0).expect("reload custom alias"),
+            pinned_alias
+        );
     }
 
     #[test]

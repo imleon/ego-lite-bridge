@@ -127,7 +127,7 @@ remote retry <config-id>
 - `ego-lite-bridge upgrade`仅获取并升级到latest manifest指向的release；不支持指定版本、回滚、自动重试或fallback；当前版本已是latest时不替换binary，也不进入skill流程；
 - 固定`ego-lite-bridge`安装目标使用目标目录内的独立`0600`非阻塞锁；同一目标已有升级时立即以busy失败，不串行等待；
 - binary在目标同目录私有暂存文件中下载、校验并设为可执行，提交顺序固定为同步暂存文件、原子rename到目标、同步父目录；rename前失败表示未提交，父目录同步失败表示已rename但durability unknown，两者均非零退出；
-- macOS升级先记录daemon状态，并从持久配置读取、校验其canonical `ego-browser`路径；原本停止时只replace并保持停止；原本运行时先stop，remote cleanup未确认则中止升级、保持停止、不commit也不restart；
+- macOS升级先记录daemon状态。原本停止时只replace并保持停止。原本运行时从持久配置读取`ego-browser`入口，按第5.2节校验通过后再stop。remote cleanup未确认则中止升级、保持停止、不commit也不restart；
 - 其他stop错误后，仅在观测到daemon已停止时从旧binary恢复，观测到仍运行或状态未知时不restart、不commit；rename前commit失败恢复原本运行的旧daemon，rename后（包括durability unknown）从安装目标restart；start失败明确返回失败，不恢复旧binary或降级；
 - 仅在原本运行的daemon已restart，或原本停止的状态已保持后输出升级成功；任何状态恢复失败均非零退出；
 - Linux升级原子替换当前bridge binary，并创建缺失的`ego-browser` shim或保留精确指向固定`ego-lite-bridge`的相对symlink；其他对象占用shim路径时明确失败；
@@ -150,13 +150,12 @@ remote retry <config-id>
 
 ### 5.2 `ego-browser` 路径
 
-LaunchAgent不得依赖交互式shell的`PATH`。`start`应解析并保存`ego-browser`的canonical absolute path：
+`start`和`restart`按 Mac 当前`PATH`顺序选择有效的`ego-browser`。LaunchAgent 和配置保存同一个绝对入口。daemon 不搜索`PATH`，Linux 请求不能指定入口。
 
-- 必须是regular executable；
-- owner必须是当前用户或root；
-- daemon只执行该绝对路径；
-- 路径变化后使用显式`restart`从当前`PATH`重新解析并保存；解析和校验必须先于停止现有daemon；
-- 配置中不保存浏览器凭据。
+- 当`$HOME/.local/bin/ego-browser`指向名为`ego-browser`的文件时，保留该入口，允许 ego lite 更新其链接。其他位置和指向异名程序的链接保存启动时解析出的 canonical 路径。
+- 选择入口、加载配置和每次执行前都校验目标。目标必须是当前用户或 root 拥有的普通可执行文件，不得设置其他用户写入位。仅当前用户拥有且属组为 admin 时允许组写入。
+- 稳定入口的目标文件名必须为`ego-browser`。每次请求只执行本次校验通过的 canonical 路径。目标失效仅导致该请求失败，不搜索其他程序，不重试。
+- 旧配置沿用原有绝对路径。用户可显式执行`restart`重新选择入口。配置中不保存浏览器凭据。
 
 ### 5.3 启停语义
 
@@ -169,7 +168,7 @@ LaunchAgent不得依赖交互式shell的`PATH`。`start`应解析并保存`ego-b
 
 `restart`：
 
-- 从当前`PATH`解析并校验新的canonical `ego-browser`路径，成功后才停止现有daemon；
+- 按第5.2节选择并校验新的`ego-browser`入口，成功后才停止现有daemon；
 - 复用完整`stop`与`start`流程；原本停止时也启动daemon；
 - remote cleanup未确认时保持停止且不尝试启动；启动失败明确返回失败，不fallback。
 
@@ -441,7 +440,7 @@ ego-lite-bridge doctor [config-id]
 - `remote add`、`remote list`和`remote retry`输出config ID、target及desired/observed state，不输出name；
 - remote status展示config ID、target、最近错误、重连状态、protocol/capabilities和请求容量，不输出name；
 - `doctor`、`remote status`、`remote retry`和`remote remove`只接受完整32字符小写十六进制config ID；
-- M7 doctor只读检查Mac本地LaunchAgent、daemon和配置中的绝对`ego-browser`路径；对remote检查持久配置中endpoint identity是否存在、desired/observed state，以及daemon当前worker快照中的已知handshake、请求容量和重连错误；
+- M7 doctor只读检查Mac本地LaunchAgent、daemon和配置中的绝对`ego-browser`入口。入口与当前目标不同时，`mac.browser`同时显示两者。对remote检查持久配置中endpoint identity是否存在、desired/observed state，以及daemon当前worker快照中的已知handshake、请求容量和重连错误；
 - M7不验证live endpoint identity是否与持久值匹配；无法证明的主动remote检查明确输出`NOT CHECKED`，不伪装为健康；
 - M7 doctor不新建SSH连接，不主动检查Linux binary、endpoint identity文件或运行目录/socket权限，也不执行端到端probe；这些live检查和probe属于Post-0.1 hardening；
 - `PASS`表示该本地或快照检查健康，`FAIL`表示检查失败，`NOT CHECKED`表示超出M7检查范围且不影响健康判定；
@@ -493,6 +492,7 @@ ego-lite-bridge doctor [config-id]
 
 - argv、非UTF-8 argv、binary streams、EOF、exit、child exit signal和Cancel语义符合第2节；
 - 8路并发不串流，单请求失败不影响其他请求；
+- 更新 Mac 上的稳定入口并删除旧版本后，同一连接的下一次请求使用新版本。拒绝不符合第5.2节的目标，入口恢复后可继续调用。
 - daemon全局active process不超过8，queued payload不超过8MiB；
 - takeover、断线、remove和stop后无残留Mac child、Linux shim或无限等待；
 - broker运行目录和socket从创建开始不可被其他UID访问；

@@ -117,11 +117,17 @@ ego-browser <args...>
 
 The daemon reconnects automatically after transient SSH or network failures.
 
+### Follow ego lite updates on the Mac
+
+Put `~/.local/bin` first in the Mac's `PATH` when you start or restart the bridge. If `~/.local/bin/ego-browser` resolves to a file named `ego-browser`, the bridge saves that entry. Before each request, the Mac resolves it again and checks the target's name, owner, and permissions. The next request after an ego lite update uses the new version without a daemon restart. Other locations and links to differently named programs keep the resolved path selected at startup.
+
+Versions through v0.1.6 always save the resolved path. If that path has disappeared, run `ego-lite-bridge restart` on the Mac before `ego-lite-bridge upgrade`. After upgrading from one of those versions, run `ego-lite-bridge restart` once to select the stable entry. Wait for active requests to finish before each restart.
+
 ## Upgrade
 
 Run `ego-lite-bridge upgrade` to upgrade directly to the latest release; selecting another version is not supported. The fixed `ego-lite-bridge` installation has a nonblocking upgrade lock, so a concurrent upgrade of that installation fails immediately as busy. The verified download is staged beside the destination, synced, atomically renamed, and followed by a parent-directory sync. A failure before rename leaves the old binary installed; a failure syncing the directory means the replacement may already be installed but durability is unknown, and the command still exits nonzero.
 
-On macOS, a running daemon is stopped before replacement and restarted afterward with its persisted canonical `ego-browser` path; a stopped daemon remains stopped. If shutdown reports unconfirmed remote cleanup, the upgrade aborts without committing or restarting and leaves the daemon stopped. If another stop error is observed after the daemon has stopped, the old daemon is restored; if it is still running or its state is unknown, no restart or commit is attempted. A pre-rename commit failure restores a previously running daemon from the old binary. After rename—including unknown durability—the installed destination is used for restart. Success is printed only after the original running/stopped state has been restored; restart failure exits nonzero.
+On macOS, a running daemon is stopped before replacement and restarted afterward with its saved `ego-browser` entry. A stopped daemon remains stopped. If shutdown reports unconfirmed remote cleanup, the upgrade aborts without committing or restarting and leaves the daemon stopped. If another stop error is observed after the daemon has stopped, the old daemon is restored; if it is still running or its state is unknown, no restart or commit is attempted. A pre-rename commit failure restores a previously running daemon from the old binary. After rename—including unknown durability—the installed destination is used for restart. Success is printed only after the original running/stopped state has been restored; restart failure exits nonzero.
 
 On Linux, the command replaces the bridge binary and creates a missing `ego-browser` shim or preserves an existing exact relative shim. The shim target is the fixed `ego-lite-bridge` binary; any other object at the shim path causes failure.
 
@@ -136,7 +142,7 @@ Lifecycle and remote-control commands run on macOS; `upgrade` runs on both platf
 | Command | Purpose | Successful output |
 | --- | --- | --- |
 | `ego-lite-bridge start` | Start the per-user daemon; it is safe to run when already started. | `ego-lite-bridge started` or `ego-lite-bridge is running` |
-| `ego-lite-bridge restart` | Resolve and validate the canonical `ego-browser` from the current `PATH`, then restart the daemon with it; a stopped daemon is started. Validation failure leaves a running daemon untouched, and unconfirmed remote cleanup leaves it stopped. | `ego-lite-bridge restarted` |
+| `ego-lite-bridge restart` | Select and validate the `ego-browser` entry from the current `PATH`. Restart the daemon or start it if stopped. Validation failure leaves a running daemon untouched, and unconfirmed remote cleanup leaves it stopped. | `ego-lite-bridge restarted` |
 | `ego-lite-bridge status` | Show daemon health plus each remote's desired and observed state. | `daemon=running remotes=<n>`, followed by `<config-id> desired=<state> observed=<state>` per remote |
 | `ego-lite-bridge doctor [config-id]` | Check the local Mac environment and the daemon's current snapshot of all remotes, or one selected remote. | `PASS`, `FAIL`, and `NOT CHECKED` records described below |
 | `ego-lite-bridge remote add <ssh-target>` | Add a remote and wait until its broker is ready. | `<config-id>\t<ssh-target>\tdesired=active observed=connected` |
@@ -150,7 +156,7 @@ Lifecycle and remote-control commands run on macOS; `upgrade` runs on both platf
 
 Desired states are `pending`, `active`, and `removing`; observed states are `connecting`, `connected`, `reconnecting`, `error`, and `removing`. Unknown unavailable detail is printed as `unknown`. `active-requests` is `<active>/<capacity>`. Every `[config-id]` or `<config-id>` selector must be the full 32-character lowercase hexadecimal ID printed by `remote add` or `remote list`; short prefixes, names, selector aliases, migration, and fallback are not supported.
 
-`doctor` is read-only. In M7 it checks whether the LaunchAgent is loaded, the daemon is running, and the configured absolute `ego-browser` path is valid. For each remote, it checks persisted endpoint identity presence and desired/observed state, plus handshake, capacity, and reconnect/error data from the daemon's **current worker snapshot**. It does not verify that the live endpoint identity matches the persisted value. `PASS` means that check is healthy in the inspected local state or snapshot; `FAIL` means an environment, daemon, selector, or snapshot check failed; `NOT CHECKED` explicitly means M7 did not open a new SSH connection or verify live endpoint identity, Linux socket permissions, or end-to-end execution. Those active remote checks are planned for post-0.1 hardening. Exit status is 0 when no check fails, 1 when any check fails, and 2 for invalid `doctor` syntax. `doctor` never repairs, installs, or changes configuration.
+`doctor` is read-only. In M7 it checks whether the LaunchAgent is loaded, the daemon is running, and the configured absolute `ego-browser` path is valid. The `mac.browser` check shows both the saved entry and its current target when they differ. For each remote, it checks persisted endpoint identity presence and desired/observed state, plus handshake, capacity, and reconnect/error data from the daemon's **current worker snapshot**. It does not verify that the live endpoint identity matches the persisted value. `PASS` means that check is healthy in the inspected local state or snapshot; `FAIL` means an environment, daemon, selector, or snapshot check failed; `NOT CHECKED` explicitly means M7 did not open a new SSH connection or verify live endpoint identity, Linux socket permissions, or end-to-end execution. Those active remote checks are planned for post-0.1 hardening. Exit status is 0 when no check fails, 1 when any check fails, and 2 for invalid `doctor` syntax. `doctor` never repairs, installs, or changes configuration.
 
 Lifecycle, diagnostics, and remote-control commands are macOS-only. Linux exposes the `ego-browser` shim plus `upgrade` and `skill install`; macOS also supports `upgrade`.
 
@@ -193,6 +199,7 @@ These steps are for contributors building from source; regular users should use 
 - SSH authentication and host-key verification define trust between the Mac and Linux host. Configure and verify them before starting the bridge.
 - Linux runtime endpoints are `/tmp/ego-lite-bridge-<uid>/broker.sock` and `/tmp/ego-lite-bridge-<uid>/owner.sock`. The directory is mode `0700` and the sockets are mode `0600`, so only the owning Linux user can connect.
 - Any process running as that Linux user can ask the Mac to run the fixed `ego-browser` executable with arbitrary arguments and stdin. Run the bridge only for a Linux account you trust.
+- Keep `~/.local/bin/ego-browser` and its symlink chain under trusted control on the Mac. If that entry starts pointing to a differently named file, requests fail until you restore the entry or explicitly restart the bridge.
 - Browser output and exit status come from the connected Mac executor. PNG screenshots are returned only from the per-request `/tmp/ego-lite-bridge-screenshots-*` transfer directory; stdout and stderr paths are never parsed as files. No local or alternate-browser fallback is used.
 
 ## Troubleshooting
@@ -201,7 +208,7 @@ These steps are for contributors building from source; regular users should use 
 - **SSH repeatedly reconnects**: verify `ssh user@linux-host true` succeeds without a password or confirmation prompt. The bridge uses SSH batch mode.
 - **Remote binary is missing**: install an executable at `~/.local/bin/ego-lite-bridge` on Linux.
 - **`ego-browser` is not found on Linux**: create the symlink above and add `~/.local/bin` to `PATH`.
-- **Mac spawn failure**: verify the real `ego-browser` is on the `PATH` inherited by `ego-lite-bridge`.
+- If **the Mac cannot start `ego-browser`**, run `ego-lite-bridge doctor` on the Mac and check `mac.browser`. Repair the reported entry or run `ego-lite-bridge restart` with the correct `PATH`.
 - **Stale Linux runtime endpoints**: stop the Mac bridge, remove `/tmp/ego-lite-bridge-$(id -u)/` only after confirming no broker is running, then start the bridge again.
 
 Both the Mac bridge and Linux broker write lifecycle and request diagnostics to stderr.

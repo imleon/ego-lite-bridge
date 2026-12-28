@@ -3699,7 +3699,14 @@ fn execute_request_inner(
     channel_out: &ChannelWriter,
     budget: &ResourceBudget,
 ) -> Result<(), RequestExecutionError> {
-    let mut command = crate::macos_process::command(program);
+    let start_error = |err: io::Error| {
+        RequestExecutionError::Local(io::Error::new(
+            err.kind(),
+            format!("failed to start ego-browser on Mac: {err}. Run `ego-lite-bridge doctor` on the Mac"),
+        ))
+    };
+    let target = crate::daemon::browser_target(Path::new(program)).map_err(start_error)?;
+    let mut command = crate::macos_process::command(target.as_os_str());
     let input_prelude =
         nodejs_input_prelude(argv, transfer_root).map_err(RequestExecutionError::Local)?;
     let eval_argv = nodejs_eval_argv(argv, transfer_root).map_err(RequestExecutionError::Local)?;
@@ -3716,12 +3723,7 @@ fn execute_request_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let _process = budget.reserve(1, 0).map_err(RequestExecutionError::Local)?;
-    let mut child = command.spawn().map_err(|err| {
-        RequestExecutionError::Local(io::Error::new(
-            err.kind(),
-            format!("failed to start ego-browser: {err}"),
-        ))
-    })?;
+    let mut child = command.spawn().map_err(start_error)?;
     let child_stdin = match child.stdin.take() {
         Some(stdin) => stdin,
         None => {
@@ -6328,6 +6330,10 @@ mod tests {
     );
 
     fn start_test_executor() -> TestExecutor {
+        start_test_executor_with(PathBuf::from("/bin/sh"))
+    }
+
+    fn start_test_executor_with(program: PathBuf) -> TestExecutor {
         let inbound = InboundScheduler::new(false);
         let worker_inbound = Arc::clone(&inbound);
         let (worker_output, writer_failed, output) = start_captured_writer();
@@ -6336,7 +6342,7 @@ mod tests {
                 &worker_inbound,
                 &worker_output,
                 &writer_failed,
-                OsStr::new("/bin/sh"),
+                program.as_os_str(),
                 None,
                 &ResourceBudget::default(),
                 |_| {},
@@ -7171,6 +7177,70 @@ mod tests {
             wait_for_messages(&output, 1).as_slice(),
             [EgoBridgeMessage::Exit { request_id: 4, .. }]
         ));
+    }
+
+    #[test]
+    fn executor_revalidates_the_browser_entry_for_each_request() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = TestDir::screenshot("browser-update");
+        let bin = root.0.join(".local/bin");
+        fs::create_dir_all(&bin).expect("create bin");
+        let entry = bin.join("ego-browser");
+        let old = root.0.join("old/ego-browser");
+        let new = root.0.join("new/ego-browser");
+        for (file, code) in [(&old, 11), (&new, 22)] {
+            fs::create_dir(file.parent().expect("parent")).expect("create version directory");
+            fs::write(file, format!("#!/bin/sh\nexit {code}\n")).expect("write browser");
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        symlink(&old, &entry).expect("select first version");
+        let (sender, output, worker) = start_test_executor_with(entry.clone());
+        let request = |request_id| {
+            sender
+                .send(Ok(EgoBridgeMessage::Open {
+                    request_id,
+                    argv: vec![],
+                    transfer_root: None,
+                }))
+                .expect("open request");
+            wait_for_messages(&output, request_id as usize)
+                .pop()
+                .expect("terminal frame")
+        };
+        let exit = |request_id, code| EgoBridgeMessage::Exit {
+            request_id,
+            code: Some(code),
+            signal: None,
+        };
+        assert_eq!(request(1), exit(1, 11));
+        fs::remove_file(&entry).expect("unlink first version");
+        symlink(&new, &entry).expect("select second version");
+        assert_eq!(request(2), exit(2, 22));
+        fs::remove_file(&old).expect("remove first version");
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o702)).expect("make world-writable");
+        assert!(matches!(
+            request(3),
+            EgoBridgeMessage::Error { request_id: 3, .. }
+        ));
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).expect("restore permissions");
+        fs::remove_file(&entry).expect("unlink second version");
+        assert!(matches!(
+            request(4),
+            EgoBridgeMessage::Error { request_id: 4, message }
+                if message.contains("ego-lite-bridge doctor") && !message.contains("browser-update")
+        ));
+        symlink("/usr/bin/true", &entry).expect("point at a different command");
+        assert!(matches!(
+            request(5),
+            EgoBridgeMessage::Error { request_id: 5, .. }
+        ));
+        fs::remove_file(&entry).expect("remove invalid entry");
+        symlink(&new, &entry).expect("restore browser entry");
+        assert_eq!(request(6), exit(6, 22));
+        drop(sender);
+        assert!(worker.join().expect("executor worker").is_err());
     }
 
     #[test]
